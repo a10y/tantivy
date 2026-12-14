@@ -24,7 +24,22 @@ use crate::Executor;
 
 pub(crate) const DOCSTORE_CACHE_CAPACITY: usize = 100;
 
-type Block = OwnedBytes;
+#[derive(Clone)]
+pub(super) enum Block {
+    Plain(OwnedBytes),
+    #[cfg(feature = "fsst-compression")]
+    Fsst(Arc<super::compression_fsst_block::FsstBlock>),
+}
+
+impl Block {
+    pub(super) fn document_bytes(&self, doc_pos: u32) -> crate::Result<OwnedBytes> {
+        match self {
+            Self::Plain(bytes) => Ok(bytes.slice(block_read_index(bytes, doc_pos)?)),
+            #[cfg(feature = "fsst-compression")]
+            Self::Fsst(block) => block.document_bytes(doc_pos),
+        }
+    }
+}
 
 /// The format version of the document store.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -69,7 +84,7 @@ pub struct StoreReader {
     cache: BlockCache,
 }
 
-/// The cache for decompressed blocks.
+/// Cache of decoded blocks or FSST tables with their encoded documents.
 struct BlockCache {
     cache: Option<Mutex<LruCache<usize, Block>>>,
     cache_hits: AtomicUsize,
@@ -152,7 +167,7 @@ impl Sum for CacheStats {
 impl StoreReader {
     /// Opens a store reader
     ///
-    /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
+    /// `cache_num_blocks` sets the number of opened blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
         let (footer, data_and_offset) = DocStoreFooter::extract_footer(store_file)?;
@@ -208,7 +223,7 @@ impl StoreReader {
         self.data.slice(checkpoint.byte_range.clone()).read_bytes()
     }
 
-    /// Loads and decompresses a block.
+    /// Opens a block.
     ///
     /// Advanced API. In most cases use [`get`](Self::get).
     fn read_block(&self, checkpoint: &Checkpoint) -> io::Result<Block> {
@@ -218,19 +233,17 @@ impl StoreReader {
         }
 
         let compressed_block = self.get_compressed_block(checkpoint)?;
-        let decompressed_block = self.decompressor.decompress_block(compressed_block)?;
+        let block = self.decompressor.open_block(compressed_block)?;
 
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
+        self.cache.put_into_cache(cache_key, block.clone());
 
-        Ok(decompressed_block)
+        Ok(block)
     }
 
     /// Reads a given document.
     ///
-    /// Calling `.get(doc)` is relatively costly as it requires
-    /// decompressing a compressed block. The store utilizes a LRU cache,
-    /// so accessing docs from the same compressed block should be faster.
+    /// Reading a document can require decoding a whole block. FSST can decode
+    /// just the requested document. The LRU caches opened blocks across reads.
     /// For that reason a store reader should be kept and reused.
     ///
     /// It should not be called to score documents
@@ -246,28 +259,13 @@ impl StoreReader {
 
     /// Returns raw bytes of a given document.
     ///
-    /// Calling `.get(doc)` is relatively costly as it requires
-    /// decompressing a compressed block. The store utilizes a LRU cache,
-    /// so accessing docs from the same compressed block should be faster.
+    /// Reading a document can require decoding a whole block. FSST can decode
+    /// just the requested document. The LRU caches opened blocks across reads.
     /// For that reason a store reader should be kept and reused.
     pub fn get_document_bytes(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block(&checkpoint)?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
-    }
-
-    /// Advanced API.
-    ///
-    /// In most cases use [`get_document_bytes`](Self::get_document_bytes).
-    fn get_document_bytes_from_block(
-        block: OwnedBytes,
-        doc_id: DocId,
-        checkpoint: &Checkpoint,
-    ) -> crate::Result<OwnedBytes> {
-        let doc_pos = doc_id - checkpoint.doc_range.start;
-
-        let range = block_read_index(&block, doc_pos)?;
-        Ok(block.slice(range))
+        block.document_bytes(doc_id - checkpoint.doc_range.start)
     }
 
     /// Iterator over all Documents in their order as they are stored in the doc store.
@@ -344,8 +342,7 @@ impl StoreReader {
                         std::io::Error::new(error_kind, "error when reading block in doc store")
                     })?;
 
-                let range = block_read_index(&block, doc_pos)?;
-                Ok(block.slice(range))
+                block.document_bytes(doc_pos)
             })
     }
 
@@ -355,26 +352,26 @@ impl StoreReader {
     }
 }
 
-fn block_read_index(block: &[u8], doc_pos: u32) -> crate::Result<Range<usize>> {
-    let doc_pos = doc_pos as usize;
-    let size_of_u32 = std::mem::size_of::<u32>();
-
-    let index_len_pos = block.len() - size_of_u32;
-    let index_len = u32::deserialize(&mut &block[index_len_pos..])? as usize;
-
-    if doc_pos > index_len {
-        return Err(crate::TantivyError::InternalError(
-            "Attempted to read doc from wrong block".to_owned(),
-        ));
+pub(super) fn block_read_index(block: &[u8], doc_pos: u32) -> io::Result<Range<usize>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid document offsets");
+    let count = u32::from_le_bytes(*block.last_chunk().ok_or_else(invalid)?);
+    if doc_pos >= count || count as usize >= block.len() / 4 {
+        return Err(invalid());
     }
-
-    let index_start = block.len() - (index_len + 1) * size_of_u32;
-    let index = &block[index_start..index_start + index_len * size_of_u32];
-
-    let start_offset = u32::deserialize(&mut &index[doc_pos * size_of_u32..])? as usize;
-    let end_offset = u32::deserialize(&mut &index[(doc_pos + 1) * size_of_u32..])
-        .unwrap_or(index_start as u32) as usize;
-    Ok(start_offset..end_offset)
+    let data_len = block.len() - (count as usize + 1) * 4;
+    let index = &block[data_len..];
+    let offset =
+        |i: u32| u32::from_le_bytes(*index[i as usize * 4..].first_chunk().unwrap()) as usize;
+    let start = offset(doc_pos);
+    let end = if doc_pos + 1 == count {
+        data_len
+    } else {
+        offset(doc_pos + 1)
+    };
+    if start > end || end > data_len {
+        return Err(invalid());
+    }
+    Ok(start..end)
 }
 
 #[cfg(feature = "quickwit")]
@@ -383,7 +380,7 @@ impl StoreReader {
     ///
     /// In most cases use [`get_async`](Self::get_async)
     ///
-    /// Loads and decompresses a block asynchronously.
+    /// Opens a block asynchronously.
     async fn read_block_async(
         &self,
         checkpoint: &Checkpoint,
@@ -401,20 +398,19 @@ impl StoreReader {
             .await?;
 
         let decompressor = self.decompressor;
-        let decompressed_block = if decompressor == Decompressor::None {
+        let block = if decompressor == Decompressor::None {
             // No need to offload a no-op to the blocking pool.
-            decompressor.decompress_block(compressed_block)?
+            decompressor.open_block(compressed_block)?
         } else {
             executor
-                .spawn_blocking(move || decompressor.decompress_block(compressed_block))
+                .spawn_blocking(move || decompressor.open_block(compressed_block))
                 .await
                 .expect("decompression panicked")?
         };
 
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
+        self.cache.put_into_cache(cache_key, block.clone());
 
-        Ok(decompressed_block)
+        Ok(block)
     }
 
     /// Reads raw bytes of a given document asynchronously.
@@ -425,7 +421,7 @@ impl StoreReader {
     ) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block_async(&checkpoint, executor).await?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
+        block.document_bytes(doc_id - checkpoint.doc_range.start)
     }
 
     /// Fetches a document asynchronously. Async version of [`get`](Self::get).

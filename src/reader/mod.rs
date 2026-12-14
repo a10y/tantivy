@@ -123,7 +123,8 @@ impl IndexReaderBuilder {
 
     /// Sets the cache size of the doc store readers.
     ///
-    /// The doc store readers cache by default DOCSTORE_CACHE_CAPACITY(100) decompressed blocks.
+    /// By default each reader caches 100 blocks (encoded with a parsed table for FSST,
+    /// decompressed for LZ4 and Zstd).
     #[must_use]
     pub fn doc_store_cache_num_blocks(
         mut self,

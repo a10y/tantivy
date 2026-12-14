@@ -3,6 +3,7 @@ use std::io;
 use common::OwnedBytes;
 use serde::{Deserialize, Serialize};
 
+use super::reader::Block;
 use super::Compressor;
 
 /// Decompressor is deserialized from the doc store footer, when opening an index.
@@ -61,34 +62,23 @@ impl Decompressor {
         }
     }
 
-    /// Uncompressed blocks are returned as is, without copying.
-    pub(crate) fn decompress_block(&self, compressed_block: OwnedBytes) -> io::Result<OwnedBytes> {
-        if *self == Self::None {
-            return Ok(compressed_block);
-        }
-        let mut decompressed_block = Vec::new();
-        self.decompress_into(compressed_block.as_slice(), &mut decompressed_block)?;
-        Ok(OwnedBytes::new(decompressed_block))
-    }
-
-    #[inline]
-    pub(crate) fn decompress_into(
-        &self,
-        compressed: &[u8],
-        decompressed: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    pub(super) fn open_block(&self, bytes: OwnedBytes) -> io::Result<Block> {
         match self {
-            Self::None => {
-                decompressed.clear();
-                decompressed.extend_from_slice(compressed);
-                Ok(())
-            }
-            #[cfg(feature = "lz4-compression")]
-            Self::Lz4 => super::compression_lz4_block::decompress(compressed, decompressed),
+            Self::None => Ok(Block::Plain(bytes)),
             #[cfg(feature = "fsst-compression")]
-            Self::Fsst => super::compression_fsst_block::decompress(compressed, decompressed),
+            Self::Fsst => super::compression_fsst_block::open(bytes),
+            #[cfg(feature = "lz4-compression")]
+            Self::Lz4 => {
+                let mut output = Vec::new();
+                super::compression_lz4_block::decompress(&bytes, &mut output)?;
+                Ok(Block::Plain(OwnedBytes::new(output)))
+            }
             #[cfg(feature = "zstd-compression")]
-            Self::Zstd => super::compression_zstd_block::decompress(compressed, decompressed),
+            Self::Zstd => {
+                let mut output = Vec::new();
+                super::compression_zstd_block::decompress(&bytes, &mut output)?;
+                Ok(Block::Plain(OwnedBytes::new(output)))
+            }
         }
     }
 }
@@ -113,7 +103,10 @@ mod tests {
     fn test_decompress_block_none_is_zero_copy() {
         let block = OwnedBytes::new(b"hello".to_vec());
         let ptr = block.as_slice().as_ptr();
-        let decompressed = Decompressor::None.decompress_block(block).unwrap();
-        assert_eq!(decompressed.as_slice().as_ptr(), ptr);
+        match Decompressor::None.open_block(block).unwrap() {
+            Block::Plain(bytes) => assert_eq!(bytes.as_slice().as_ptr(), ptr),
+            #[cfg(feature = "fsst-compression")]
+            Block::Fsst(_) => panic!("expected uncompressed bytes"),
+        }
     }
 }

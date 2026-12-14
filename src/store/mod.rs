@@ -7,14 +7,9 @@
 //! When the buffer exceeds `block_size` (defaults to 16K), the buffer is compressed
 //! using LZ4, FSST or Zstd and the resulting block is written to disk.
 //!
-//! One can then request for a specific `DocId`.
-//! A skip list helps navigating to the right block,
-//! decompresses it entirely and returns the document within it.
-//!
-//! If the last document requested was in the same block,
-//! the reader is smart enough to avoid decompressing
-//! the block a second time, but their is no real
-//! uncompressed block* cache.
+//! A skip list maps a `DocId` to its block. LZ4 and Zstd decode and cache
+//! whole blocks. FSST caches the symbol table and encoded bytes, then decodes
+//! only the requested document using its compressed offsets.
 //!
 //! A typical use case for the store is, once
 //! the search result page has been computed, returning

@@ -2,10 +2,17 @@
 
 Enable `fsst-compression` and set `IndexSettings::docstore_compression` to
 `tantivy::store::Compressor::Fsst` (`"fsst"` in JSON). Enable the same feature
-on readers. The default is unchanged. Each block trains and stores its own
-symbol table, falling back to raw bytes if the table and compressed payload
-would not save space. Reading one document still decodes its whole block on
-a cache miss. This does not change postings or fast fields.
+on readers. The default is unchanged. Each block trains one shared symbol
+table but encodes documents independently. A plain index at the end of the
+block gives the compressed range of each document. The reader loads the block
+on a cache miss and caches the parsed table and encoded bytes. Each read,
+even a cache hit, expands only the requested document, including all of its
+stored fields. If compression would grow the block, the writer stores it raw.
+Postings and fast fields are unchanged.
+
+Readers also accept the earlier whole-block FSST encoding. Upgrade readers
+before writers: older readers cannot decode the new format. Reindex to get
+selective reads everywhere, since merges can copy existing blocks verbatim.
 
 ## Reproduce from the repository root
 
@@ -22,7 +29,29 @@ It measures `Searcher::doc` including deserialization, not query execution or
 cold disk I/O. Each workload has one warm-up pass, then nine passes alternating
 codec order. Random reads use the same seeded permutation for both codecs.
 
-## Example results (Arm Neoverse-N3, release, fsst-rs 0.7.0, lz4_flex 0.14.2)
+## Per-document FSST
+
+Arm Neoverse-N3, release, fsst-rs 0.7.0, lz4_flex 0.14.2. The 32,000-document
+run used the same benchmark and settings as the baseline below.
+
+| Metric | LZ4 | Per-document FSST |
+|---|---:|---:|
+| Store bytes | 22,213,799 | 22,650,764 |
+| Whole index bytes | 34,641,103 | 35,078,069 |
+| Build time | 0.699 s | 1.720 s |
+| Random, cache off | 6.620 µs/doc | 2.170 µs/doc |
+| Random, 5.0% cache hits | 6.681 µs/doc | 2.237 µs/doc |
+| Sequential, 93.7% cache hits | 1.167 µs/doc | 1.234 µs/doc |
+
+Random reads with the default cache were 2.99× as fast for a 1.26% larger
+index. With only 1,000 documents and 100% cache hits, LZ4 instead took
+0.724 µs/doc versus 1.073 for FSST: LZ4 serves hits from decoded bytes while
+FSST still decodes the requested document. With the cache disabled on that
+same small corpus the times were 6.087 and 1.608 µs/doc respectively.
+
+## Baseline: whole-block FSST (01dd7373)
+
+Arm Neoverse-N3, release, fsst-rs 0.7.0, lz4_flex 0.14.2.
 
 32,000 documents. Sizes are logical file bytes; read times are medians of
 pass averages. Build time is a single measurement from adding documents through
