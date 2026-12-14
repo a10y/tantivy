@@ -5,7 +5,7 @@
 //!
 //! Internally, documents (or rather their stored fields) are serialized to a buffer.
 //! When the buffer exceeds `block_size` (defaults to 16K), the buffer is compressed
-//! using LZ4 or Zstd and the resulting block is written to disk.
+//! using LZ4, FSST or Zstd and the resulting block is written to disk.
 //!
 //! One can then request for a specific `DocId`.
 //! A skip list helps navigating to the right block,
@@ -48,6 +48,8 @@ mod store_compressor;
 /// Doc store version in footer to handle format changes.
 pub(crate) const DOC_STORE_VERSION: DocStoreVersion = DocStoreVersion::V2;
 
+#[cfg(feature = "fsst-compression")]
+mod compression_fsst_block;
 #[cfg(feature = "lz4-compression")]
 mod compression_lz4_block;
 
@@ -200,6 +202,12 @@ pub(crate) mod tests {
     #[test]
     fn test_store_no_compression() -> crate::Result<()> {
         test_store(Compressor::None, BLOCK_SIZE, true)
+    }
+
+    #[cfg(feature = "fsst-compression")]
+    #[test]
+    fn test_store_fsst_block() -> crate::Result<()> {
+        test_store(Compressor::Fsst, BLOCK_SIZE, true)
     }
 
     #[cfg(feature = "lz4-compression")]

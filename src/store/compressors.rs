@@ -13,6 +13,9 @@ pub enum Compressor {
     /// Use the lz4 compressor (block format)
     #[cfg(feature = "lz4-compression")]
     Lz4,
+    /// Train an independent FSST symbol table for each document block.
+    #[cfg(feature = "fsst-compression")]
+    Fsst,
     /// Use the zstd compressor
     #[cfg(feature = "zstd-compression")]
     Zstd(ZstdCompressor),
@@ -25,6 +28,8 @@ impl Serialize for Compressor {
             Compressor::None => serializer.serialize_str("none"),
             #[cfg(feature = "lz4-compression")]
             Compressor::Lz4 => serializer.serialize_str("lz4"),
+            #[cfg(feature = "fsst-compression")]
+            Compressor::Fsst => serializer.serialize_str("fsst"),
             #[cfg(feature = "zstd-compression")]
             Compressor::Zstd(zstd) => serializer.serialize_str(&zstd.ser_to_string()),
         }
@@ -37,6 +42,14 @@ impl<'de> Deserialize<'de> for Compressor {
         let buf = String::deserialize(deserializer)?;
         let compressor = match buf.as_str() {
             "none" => Compressor::None,
+            #[cfg(feature = "fsst-compression")]
+            "fsst" => Compressor::Fsst,
+            #[cfg(not(feature = "fsst-compression"))]
+            "fsst" => {
+                return Err(serde::de::Error::custom(
+                    "unsupported variant `fsst`, please enable Tantivy's `fsst-compression` feature",
+                ))
+            }
             #[cfg(feature = "lz4-compression")]
             "lz4" => Compressor::Lz4,
             #[cfg(not(feature = "lz4-compression"))]
@@ -63,6 +76,8 @@ impl<'de> Deserialize<'de> for Compressor {
                         "none",
                         #[cfg(feature = "lz4-compression")]
                         "lz4",
+                        #[cfg(feature = "fsst-compression")]
+                        "fsst",
                         #[cfg(feature = "zstd-compression")]
                         "zstd",
                         #[cfg(feature = "zstd-compression")]
@@ -158,6 +173,8 @@ impl Compressor {
             }
             #[cfg(feature = "lz4-compression")]
             Self::Lz4 => super::compression_lz4_block::compress(uncompressed, compressed),
+            #[cfg(feature = "fsst-compression")]
+            Self::Fsst => super::compression_fsst_block::compress(uncompressed, compressed),
             #[cfg(feature = "zstd-compression")]
             Self::Zstd(_zstd_compressor) => super::compression_zstd_block::compress(
                 uncompressed,

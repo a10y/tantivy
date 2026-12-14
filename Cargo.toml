@@ -27,6 +27,7 @@ regex = { version = "1.5.5", default-features = false, features = [
 aho-corasick = "1.0"
 tantivy-fst = "0.5"
 memmap2 = { version = "0.9.0", optional = true }
+fsst-rs = { version = "0.7", optional = true }
 lz4_flex = { version = "0.14", default-features = false, optional = true }
 zstd = { version = "0.14", optional = true, default-features = false }
 tempfile = { version = "3.12.0", optional = true }
@@ -145,6 +146,7 @@ mmap = ["fs4", "tempfile", "memmap2"]
 stopwords = []
 
 lz4-compression = ["lz4_flex"]
+fsst-compression = ["dep:fsst-rs"]
 zstd-compression = ["zstd"]
 
 # enable zstd-compression in columnar (and sstable)
@@ -188,6 +190,10 @@ members = [
 name = "failpoints"
 path = "tests/failpoints/mod.rs"
 required-features = ["failpoints"]
+
+[[example]]
+name = "fsst_vs_lz4"
+required-features = ["mmap", "fsst-compression", "lz4-compression"]
 
 [[example]]
 name = "aggregation_jitexpr"

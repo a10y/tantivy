@@ -13,6 +13,9 @@ pub enum Decompressor {
     /// Use the lz4 decompressor (block format)
     #[cfg(feature = "lz4-compression")]
     Lz4,
+    /// Use the FSST decompressor.
+    #[cfg(feature = "fsst-compression")]
+    Fsst,
     /// Use the zstd decompressor
     #[cfg(feature = "zstd-compression")]
     Zstd,
@@ -24,6 +27,8 @@ impl From<Compressor> for Decompressor {
             Compressor::None => Decompressor::None,
             #[cfg(feature = "lz4-compression")]
             Compressor::Lz4 => Decompressor::Lz4,
+            #[cfg(feature = "fsst-compression")]
+            Compressor::Fsst => Decompressor::Fsst,
             #[cfg(feature = "zstd-compression")]
             Compressor::Zstd(_) => Decompressor::Zstd,
         }
@@ -38,6 +43,8 @@ impl Decompressor {
             1 => Decompressor::Lz4,
             #[cfg(feature = "zstd-compression")]
             4 => Decompressor::Zstd,
+            #[cfg(feature = "fsst-compression")]
+            5 => Decompressor::Fsst,
             _ => panic!("unknown compressor id {id:?}"),
         }
     }
@@ -49,6 +56,8 @@ impl Decompressor {
             Self::Lz4 => 1,
             #[cfg(feature = "zstd-compression")]
             Self::Zstd => 4,
+            #[cfg(feature = "fsst-compression")]
+            Self::Fsst => 5,
         }
     }
 
@@ -76,6 +85,8 @@ impl Decompressor {
             }
             #[cfg(feature = "lz4-compression")]
             Self::Lz4 => super::compression_lz4_block::decompress(compressed, decompressed),
+            #[cfg(feature = "fsst-compression")]
+            Self::Fsst => super::compression_fsst_block::decompress(compressed, decompressed),
             #[cfg(feature = "zstd-compression")]
             Self::Zstd => super::compression_zstd_block::decompress(compressed, decompressed),
         }
